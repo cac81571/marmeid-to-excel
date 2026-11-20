@@ -83,6 +83,8 @@ Sub MermaidToShapes()
                 Next
                 curId = ParseNode(Trim(Mid(s, pos)), nodes, kinds)
                 If prevId <> "" And curId <> "" Then edges.Add prevId & vbLf & curId & vbLf & kind & vbLf & label
+            ElseIf s <> "" And DirectionOf(s) = "" Then
+                If (InStr(s, "@{") > 0 Or HasOpenMark(s)) And NodeOK(s) Then ParseNode s, nodes, kinds
             End If
         End If
     Next
@@ -431,7 +433,10 @@ Private Function LineOK(ByVal s As String, re As Object) As Boolean
     If d = "?" Then Exit Function
     If d <> "" Then LineOK = True: Exit Function
     re.Pattern = ArrowPattern()
-    If Not re.Test(s) Then LineOK = True: Exit Function
+    If Not re.Test(s) Then
+        If InStr(s, "@{") > 0 Or HasOpenMark(s) Then LineOK = NodeOK(s) Else LineOK = True
+        Exit Function
+    End If
     re.Pattern = ArrowPattern()
     pos = 1
     For Each m In re.Execute(s)
