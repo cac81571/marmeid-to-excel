@@ -5,6 +5,7 @@ Option Explicit
 ' アクティブシートの A 列に Mermaid の行を書いて MermaidToShapes を実行する。
 ' 配置は「記法」シートの配置方向。上から下は TD、左から右は LR。省略時は TD。
 ' 記法とオブジェクト名の対応は「記法」シート。お手本図形のシート名は、記法シートの「設定シート」の右のセル。空なら「設定」。
+' subgraph / end は、線表の記法「subgraph」行のお手本で囲み枠を描く（並びは現状の段配置のまま）。
 
 Private Const SETTING_SHEET As String = "設定"
 Private Const NOTATION_SHEET As String = "記法"
@@ -20,6 +21,8 @@ Private Const TD_ORIGIN_TOP As Single = 20      ' 最初の段の Top
 Private Const TD_RANK_GAP As Single = 40        ' 段と段のすき間
 Private Const TD_SIBLING_GAP As Single = 30     ' 同じ段の図形のすき間
 Private Const TD_MIN_LEFT As Single = 250       ' Left の下限
+Private Const SUBGRAPH_PAD As Single = 12       ' 枠と中身の余白
+Private Const SUBGRAPH_TITLE_PAD As Single = 16  ' タイトル用の上余白
 
 Private PlaceTDOrigin As Single, PlaceTDRankGap As Single, PlaceTDSiblingGap As Single, PlaceTDMinCross As Single
 Private PlaceLROrigin As Single, PlaceLRRankGap As Single, PlaceLRSiblingGap As Single, PlaceLRMinCross As Single
@@ -30,6 +33,7 @@ Private LineMap As Object          ' 矢印の記法 -> オブジェクト名
 Private DirectionMap As Object     ' 配置の記法 -> TD / LR
 Private ShapeNameMap As Object     ' @{ shape: 名前 } の名前 -> オブジェクト名
 Private DefaultShape As String     ' 括弧のない ID に使うオブジェクト名
+Private SubgraphShape As String    ' 記法 subgraph のオブジェクト名。空なら枠なし
 
 Sub MermaidToShapes()
     Dim ws As Worksheet: Set ws = ActiveSheet
@@ -52,7 +56,10 @@ Sub MermaidToShapes()
     Dim kinds As Object: Set kinds = CreateObject("Scripting.Dictionary")  ' id -> オブジェクト名
     Dim level As Object: Set level = CreateObject("Scripting.Dictionary")
     Dim edges As New Collection
+    Dim subgraphs As New Collection   ' Dictionary: id/title/parent/depth/members
+    Dim sgStack As New Collection     ' 開いている subgraph の 1 始まり索引
     Dim r As Long, s As String, flow As String, d As String
+    Dim sgId As String, sgTitle As String, sg As Object
 
     ' 1. 読み込み（A列）。記法が不正なセルはピンクにして、その行は図形にしない
     Dim re As Object, m As Object, pos As Long, prevId As String, curId As String, kind As String, label As String
@@ -70,11 +77,26 @@ Sub MermaidToShapes()
                 If d = "TD" Or d = "LR" Then flow = d
             End If
             re.Pattern = ArrowPattern()
-            If s <> "" And re.Test(s) Then
+            If s <> "" And IsSubgraphEnd(s) Then
+                If sgStack.Count = 0 Then
+                    ws.Cells(r, 1).Interior.Color = RGB(255, 192, 203)
+                Else
+                    sgStack.Remove sgStack.Count
+                End If
+            ElseIf s <> "" And IsSubgraphHeader(s) Then
+                If Not ParseSubgraphHeader(s, sgId, sgTitle) Then
+                    ws.Cells(r, 1).Interior.Color = RGB(255, 192, 203)
+                Else
+                    Set sg = NewSubgraph(sgId, sgTitle, sgStack, subgraphs)
+                    subgraphs.Add sg
+                    sgStack.Add subgraphs.Count
+                End If
+            ElseIf s <> "" And re.Test(s) Then
                 re.Pattern = ArrowPattern()
                 pos = 1: prevId = "": kind = "": label = ""
                 For Each m In re.Execute(s)
                     curId = ParseNode(Trim(Mid(s, pos, m.FirstIndex + 1 - pos)), nodes, kinds)
+                    AddNodeToOpenSubgraphs curId, sgStack, subgraphs
                     If prevId <> "" Then edges.Add prevId & vbLf & curId & vbLf & kind & vbLf & label
                     prevId = curId
                     kind = LineKind(ArrowOp(m.Value))
@@ -82,9 +104,13 @@ Sub MermaidToShapes()
                     pos = m.FirstIndex + m.Length + 1
                 Next
                 curId = ParseNode(Trim(Mid(s, pos)), nodes, kinds)
+                AddNodeToOpenSubgraphs curId, sgStack, subgraphs
                 If prevId <> "" And curId <> "" Then edges.Add prevId & vbLf & curId & vbLf & kind & vbLf & label
             ElseIf s <> "" And DirectionOf(s) = "" Then
-                If (InStr(s, "@{") > 0 Or HasOpenMark(s)) And NodeOK(s) Then ParseNode s, nodes, kinds
+                If (InStr(s, "@{") > 0 Or HasOpenMark(s)) And NodeOK(s) Then
+                    curId = ParseNode(s, nodes, kinds)
+                    AddNodeToOpenSubgraphs curId, sgStack, subgraphs
+                End If
             End If
         End If
     Next
@@ -112,6 +138,7 @@ Sub MermaidToShapes()
     For Each e In edges
         need(EdgePart(e, 2)) = True
     Next
+    If SubgraphShape <> "" And subgraphs.Count > 0 Then need(SubgraphShape) = True
     For Each k In need.Keys
         If FindTemplate(cfg, CStr(k)) Is Nothing Then miss = miss & CStr(k) & vbCrLf
     Next
@@ -150,6 +177,12 @@ Sub MermaidToShapes()
         End If
         AddLineLabel ws, c, EdgePart(e, 3)
     Next
+
+    ' 7. subgraph 枠（ノード・線の背面）
+    If SubgraphShape <> "" And subgraphs.Count > 0 Then
+        DrawSubgraphFrames ws, cfg, shp, subgraphs
+    End If
+
     Application.ScreenUpdating = True
     Exit Sub
 ConnectFail:
@@ -290,6 +323,156 @@ Private Function IsFormButton(sh As Shape) As Boolean
     IsFormButton = (sh.FormControlType = xlButtonControl)
 End Function
 
+Private Function IsSubgraphEnd(ByVal s As String) As Boolean
+    IsSubgraphEnd = (LCase$(Trim$(s)) = "end")
+End Function
+
+Private Function IsSubgraphHeader(ByVal s As String) As Boolean
+    Dim low As String
+    low = LCase$(Trim$(s))
+    IsSubgraphHeader = (low = "subgraph" Or Left$(low, 9) = "subgraph ")
+End Function
+
+' subgraph id [Title] / subgraph id / subgraph Title
+Private Function ParseSubgraphHeader(ByVal s As String, ByRef id As String, ByRef title As String) As Boolean
+    Dim re As Object, m As Object, rest As String
+    id = "": title = ""
+    Set re = CreateObject("VBScript.RegExp")
+    re.IgnoreCase = True
+    re.Pattern = "^subgraph(?:\s+(.*))?$"
+    Set m = re.Execute(Trim$(s))
+    If m.Count = 0 Then Exit Function
+    rest = Trim$(m(0).SubMatches(0) & "")
+    If rest = "" Then
+        id = "sg"
+        title = "sg"
+        ParseSubgraphHeader = True
+        Exit Function
+    End If
+    re.Pattern = "^([A-Za-z_][A-Za-z0-9_]*)\s*\[\s*(.*?)\s*\]\s*$"
+    Set m = re.Execute(rest)
+    If m.Count > 0 Then
+        id = m(0).SubMatches(0)
+        title = MermaidNewlines(Unquote(Trim$(m(0).SubMatches(1) & "")))
+        If title = "" Then title = id
+        ParseSubgraphHeader = True
+        Exit Function
+    End If
+    re.Pattern = "^([A-Za-z_][A-Za-z0-9_]*)\s*$"
+    Set m = re.Execute(rest)
+    If m.Count > 0 Then
+        id = m(0).SubMatches(0)
+        title = id
+        ParseSubgraphHeader = True
+        Exit Function
+    End If
+    ' タイトルのみ（空白可）。id は英数字以外を除いた短縮
+    title = MermaidNewlines(Unquote(rest))
+    id = CleanId(Replace(rest, " ", "_"))
+    If Not IdOK(id) Then id = "sg"
+    ParseSubgraphHeader = True
+End Function
+
+Private Function NewSubgraph(ByVal id As String, ByVal title As String, sgStack As Collection, subgraphs As Collection) As Object
+    Dim sg As Object, parentIdx As Long, depth As Long
+    Set sg = CreateObject("Scripting.Dictionary")
+    parentIdx = 0
+    depth = 1
+    If sgStack.Count > 0 Then
+        parentIdx = CLng(sgStack(sgStack.Count))
+        depth = CLng(subgraphs(parentIdx)("depth")) + 1
+    End If
+    sg("id") = id
+    sg("title") = title
+    sg("parent") = parentIdx
+    sg("depth") = depth
+    Set sg("members") = CreateObject("Scripting.Dictionary")
+    Set NewSubgraph = sg
+End Function
+
+Private Sub AddNodeToOpenSubgraphs(ByVal nodeId As String, sgStack As Collection, subgraphs As Collection)
+    Dim idx As Long, sg As Object
+    If nodeId = "" Or sgStack.Count = 0 Then Exit Sub
+    idx = CLng(sgStack(sgStack.Count))
+    Set sg = subgraphs(idx)
+    sg("members")(nodeId) = True
+End Sub
+
+' 内側から枠を置き、SendToBack でノード・線の後ろへ
+Private Sub DrawSubgraphFrames(ws As Worksheet, cfg As Worksheet, shp As Object, subgraphs As Collection)
+    Dim maxDepth As Long, depth As Long, i As Long
+    Dim sg As Object, frames As Object, sh As Shape
+    Dim leftAt As Single, topAt As Single, rightAt As Single, bottomAt As Single
+    Dim hasBox As Boolean, mk, childIdx As Long, childSh As Shape
+    Set frames = CreateObject("Scripting.Dictionary")
+
+    For i = 1 To subgraphs.Count
+        Set sg = subgraphs(i)
+        ' parent の depth から再計算
+        If CLng(sg("parent")) = 0 Then
+            sg("depth") = 1
+        Else
+            sg("depth") = CLng(subgraphs(CLng(sg("parent")))("depth")) + 1
+        End If
+        If CLng(sg("depth")) > maxDepth Then maxDepth = CLng(sg("depth"))
+    Next
+
+    For depth = maxDepth To 1 Step -1
+        For i = 1 To subgraphs.Count
+            Set sg = subgraphs(i)
+            If CLng(sg("depth")) <> depth Then GoTo NextSg
+            hasBox = False
+            leftAt = 0: topAt = 0: rightAt = 0: bottomAt = 0
+            For Each mk In sg("members").Keys
+                If shp.Exists(CStr(mk)) Then
+                    Set sh = shp(CStr(mk))
+                    ExpandBox hasBox, leftAt, topAt, rightAt, bottomAt, _
+                        sh.Left, sh.Top, sh.Left + sh.Width, sh.Top + sh.Height
+                End If
+            Next
+            For childIdx = 1 To subgraphs.Count
+                If CLng(subgraphs(childIdx)("parent")) = i And frames.Exists(childIdx) Then
+                    Set childSh = frames(childIdx)
+                    ExpandBox hasBox, leftAt, topAt, rightAt, bottomAt, _
+                        childSh.Left, childSh.Top, childSh.Left + childSh.Width, childSh.Top + childSh.Height
+                End If
+            Next
+            If Not hasBox Then GoTo NextSg
+            leftAt = leftAt - SUBGRAPH_PAD
+            topAt = topAt - SUBGRAPH_PAD - SUBGRAPH_TITLE_PAD
+            rightAt = rightAt + SUBGRAPH_PAD
+            bottomAt = bottomAt + SUBGRAPH_PAD
+            Set sh = CopyTemplate(FindTemplate(cfg, SubgraphShape), ws)
+            sh.Name = "subgraph_" & CStr(i) & "_" & CStr(sg("id"))
+            sh.Left = leftAt
+            sh.Top = topAt
+            sh.Width = rightAt - leftAt
+            sh.Height = bottomAt - topAt
+            On Error Resume Next
+            sh.TextFrame2.TextRange.Text = CStr(sg("title"))
+            sh.TextFrame2.VerticalAnchor = msoAnchorTop
+            On Error GoTo 0
+            sh.ZOrder msoSendToBack
+            Set frames(i) = sh
+NextSg:
+        Next
+    Next
+End Sub
+
+Private Sub ExpandBox(ByRef hasBox As Boolean, ByRef leftAt As Single, ByRef topAt As Single, _
+    ByRef rightAt As Single, ByRef bottomAt As Single, _
+    ByVal l As Single, ByVal t As Single, ByVal r As Single, ByVal b As Single)
+    If Not hasBox Then
+        leftAt = l: topAt = t: rightAt = r: bottomAt = b
+        hasBox = True
+    Else
+        If l < leftAt Then leftAt = l
+        If t < topAt Then topAt = t
+        If r > rightAt Then rightAt = r
+        If b > bottomAt Then bottomAt = b
+    End If
+End Sub
+
 ' 「設定」シートから名前でお手本を探す。無いときは Nothing
 Private Function FindTemplate(cfg As Worksheet, ByVal name As String) As Shape
     Dim sh As Shape
@@ -402,7 +585,7 @@ Private Function ArrowLabel(ByVal token As String) As String
     If p = 0 Then Exit Function
     q = InStr(p + 1, token, "|")
     If q = 0 Then Exit Function
-    ArrowLabel = Trim(Mid(token, p + 1, q - p - 1))
+    ArrowLabel = Unquote(Trim(Mid(token, p + 1, q - p - 1)))
 End Function
 
 ' 条件文字を線の中央に置く。コネクタ自体には文字を載せられない
@@ -421,7 +604,7 @@ Private Sub AddLineLabel(ws As Worksheet, c As Shape, ByVal label As String)
         .MarginTop = 0
         .MarginBottom = 0
         .VerticalAnchor = msoAnchorMiddle
-        .TextRange.Text = label
+        .TextRange.Text = MermaidNewlines(label)
         .TextRange.Font.Size = 11
         .TextRange.ParagraphFormat.Alignment = msoAlignCenter
     End With
@@ -437,9 +620,15 @@ End Function
 ' 矢印を含む行の各ノードが、対応している記法かどうか
 Private Function LineOK(ByVal s As String, re As Object) As Boolean
     Dim m As Object, pos As Long, d As String
+    Dim sgId As String, sgTitle As String
     d = DirectionOf(s)
     If d = "?" Then Exit Function
     If d <> "" Then LineOK = True: Exit Function
+    If IsSubgraphEnd(s) Then LineOK = True: Exit Function
+    If IsSubgraphHeader(s) Then
+        LineOK = ParseSubgraphHeader(s, sgId, sgTitle)
+        Exit Function
+    End If
     re.Pattern = ArrowPattern()
     If Not re.Test(s) Then
         If InStr(s, "@{") > 0 Or HasOpenMark(s) Then LineOK = NodeOK(s) Else LineOK = True
@@ -590,6 +779,7 @@ Private Function ReadAttrNode(ByVal s As String, ByRef id As String, ByRef shape
     If q = 0 Or q <> Len(s) Then Exit Function
     If Not ParseAttrs(Mid$(s, p + 2, q - (p + 2)), shapeName, labelText) Then Exit Function
     If labelText = "" Then labelText = id
+    labelText = MermaidNewlines(labelText)
     ReadAttrNode = True
 End Function
 
@@ -683,9 +873,21 @@ End Function
 
 ' 開始位置から閉じ記号の手前までを表示文字にする
 Private Function NodeText(ByVal s As String, ByVal startAt As Long, ByVal closer As String) As String
-    Dim q As Long
+    Dim q As Long, t As String
     q = InStr(startAt, s, closer)
-    If q > 0 Then NodeText = Trim(Mid(s, startAt, q - startAt)) Else NodeText = Trim(Mid(s, startAt))
+    If q > 0 Then t = Trim(Mid(s, startAt, q - startAt)) Else t = Trim(Mid(s, startAt))
+    NodeText = MermaidNewlines(Unquote(t))
+End Function
+
+' Mermaid の <br/> などを改行にする
+Private Function MermaidNewlines(ByVal s As String) As String
+    s = Replace(s, "<br/>", vbLf)
+    s = Replace(s, "<br />", vbLf)
+    s = Replace(s, "<br>", vbLf)
+    s = Replace(s, "<BR/>", vbLf)
+    s = Replace(s, "<BR />", vbLf)
+    s = Replace(s, "<BR>", vbLf)
+    MermaidNewlines = s
 End Function
 
 ' 記法シートで見出し「設定シート」の右（空なら下）に書いたシート名。空なら「設定」
@@ -756,6 +958,7 @@ Private Function LoadNotation(ByRef errMsg As String) As Boolean
     Set DirectionMap = CreateObject("Scripting.Dictionary")
     Set ShapeNameMap = CreateObject("Scripting.Dictionary")
     DefaultShape = ""
+    SubgraphShape = ""
     PlaceTDOrigin = TD_ORIGIN_TOP: PlaceTDRankGap = TD_RANK_GAP: PlaceTDSiblingGap = TD_SIBLING_GAP: PlaceTDMinCross = TD_MIN_LEFT
     PlaceLROrigin = LR_ORIGIN_LEFT: PlaceLRRankGap = LR_RANK_GAP: PlaceLRSiblingGap = LR_SIBLING_GAP: PlaceLRMinCross = LR_MIN_TOP
 
@@ -815,7 +1018,12 @@ Private Function LoadNotation(ByRef errMsg As String) As Boolean
                     errMsg = "「記法」シートの " & r & " 行目は、図形とオブジェクト名を入れてください。"
                     Exit Function
                 End If
-                ShapeNameMap(fig) = nm
+                ' subgraph は囲み枠のお手本（@{ shape: subgraph } のノードにはしない）
+                If fig = "subgraph" Then
+                    SubgraphShape = nm
+                Else
+                    ShapeNameMap(fig) = nm
+                End If
             Else
                 errMsg = "「記法」シートの " & r & " 行目は、開始と終了、または図形を入れてください。"
                 Exit Function
@@ -835,8 +1043,12 @@ Private Function LoadNotation(ByRef errMsg As String) As Boolean
                 errMsg = "「記法」シートの " & r & " 行目は、線の記法とオブジェクト名を入れてください。"
                 Exit Function
             End If
-            If Not LineMap.Exists(op) Then LineOpList.Add op
-            LineMap(op) = nm
+            If LCase$(op) = "subgraph" Then
+                SubgraphShape = nm
+            Else
+                If Not LineMap.Exists(op) Then LineOpList.Add op
+                LineMap(op) = nm
+            End If
         End If
     Next
     If LineOpList.Count = 0 Then
@@ -883,7 +1095,11 @@ Private Function LoadNotation(ByRef errMsg As String) As Boolean
                     errMsg = "「記法」シートの " & r & " 行目は、shape とオブジェクト名を入れてください。"
                     Exit Function
                 End If
-                ShapeNameMap(op) = nm
+                If op = "subgraph" Then
+                    SubgraphShape = nm
+                Else
+                    ShapeNameMap(op) = nm
+                End If
             End If
         Next
     End If
