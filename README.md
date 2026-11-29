@@ -108,6 +108,9 @@ A[受付] --> B[確認] --> C(終了)
 | 記法 | 意味 |
 |---|---|
 | `sequenceDiagram` | シーケンス図の開始 |
+| `autonumber` | メッセージ起点に丸番号を付ける |
+| `autonumber off` | 丸番号をやめる |
+| `autonumber 10` | 10 から丸番号を付ける |
 | `participant A` / `participant A as 画面` | 参加者 |
 | `actor A` / `actor A as 利用者` | 参加者（同じ箱） |
 | `A->>B: 文言` | 実線矢印 |
@@ -121,6 +124,7 @@ A[受付] --> B[確認] --> C(終了)
 
 ```
 sequenceDiagram
+autonumber
 participant A as 画面
 participant B as API
 Note right of A: 入力チェック
@@ -138,6 +142,9 @@ B-->>A: レスポンス
 | `tpl_seq_msg` | `->>` 実線矢印（コネクタ） |
 | `tpl_seq_msg_dot` | `-->>` 点線矢印（コネクタ） |
 | `tpl_seq_note` | ノート |
+| `tpl_seq_autonumber` | （任意）通し番号の丸。無ければ灰色の丸＋白文字 |
+
+`autonumber` を使うと、矢印の起点（ライフライン上）に番号の丸を置き、線はその外側から引きます。ラベル文言には番号を付けません。色や大きさは設定シートの `tpl_seq_autonumber`（楕円）で合わせられます。
 
 配置は「記法」シートで変えられます。見出し `記法` の行に `sequenceDiagram` を書き、同じ行に次の値を置きます。単位はポイントです。空欄は初期値のままです。
 

@@ -3,7 +3,7 @@ Option Explicit
 
 ' Mermaid シーケンス図（最小） -> Excel オートシェイプ変換
 ' アクティブシートの A 列に sequenceDiagram を書いて MermaidSequenceToShapes を実行する。
-' 対応: participant / actor、->> と -->>、Note left/right/over、未宣言 ID の自動追加。
+' 対応: participant / actor、->> と -->>、Note left/right/over、autonumber（起点の丸番号）、未宣言 ID の自動追加。
 ' お手本図形のシート名は、記法シートの「設定シート」の右のセル。空なら「設定」。
 
 Private Const SETTING_SHEET As String = "設定"
@@ -14,6 +14,8 @@ Private Const TPL_LIFELINE As String = "tpl_seq_lifeline"
 Private Const TPL_MSG As String = "tpl_seq_msg"
 Private Const TPL_MSG_DOT As String = "tpl_seq_msg_dot"
 Private Const TPL_NOTE As String = "tpl_seq_note"
+Private Const TPL_AUTONUM As String = "tpl_seq_autonumber"
+Private Const AUTONUM_SIZE As Single = 18  ' お手本なしのときの丸の直径
 
 ' 配置の初期値（ポイント）。記法シートの sequenceDiagram 行が空のときに使う
 Private Const ORIGIN_LEFT As Single = 80
@@ -41,6 +43,8 @@ Sub MermaidSequenceToShapes()
     Dim actors As Object, actorOrder As Collection, events As Collection
     Dim r As Long, s As String, seenHeader As Boolean, lineKind As String
     Dim miss As String
+    Dim useAutoNum As Boolean, autoNumNext As Long
+    autoNumNext = 1
 
     If Not LoadSeqLayout(layoutErr) Then
         MsgBox layoutErr, vbExclamation
@@ -73,12 +77,16 @@ Sub MermaidSequenceToShapes()
         Select Case lineKind
             Case "header"
                 seenHeader = True
+            Case "autonumber"
+                If Not ApplyAutonumber(s, useAutoNum, autoNumNext) Then
+                    ws.Cells(r, 1).Interior.Color = RGB(255, 192, 203)
+                End If
             Case "participant"
                 If Not AddParticipant(s, actors, actorOrder) Then
                     ws.Cells(r, 1).Interior.Color = RGB(255, 192, 203)
                 End If
             Case "message"
-                If Not AddMessage(s, actors, actorOrder, events) Then
+                If Not AddMessage(s, actors, actorOrder, events, useAutoNum, autoNumNext) Then
                     ws.Cells(r, 1).Interior.Color = RGB(255, 192, 203)
                 End If
             Case "note"
@@ -114,7 +122,7 @@ NextRow:
     DrawSequence ws, cfg, actors, actorOrder, events
 End Sub
 
-' header / participant / message / note / skip / bad
+' header / autonumber / participant / message / note / skip / bad
 Private Function ClassifySeqLine(ByVal s As String) As String
     Dim re As Object, low As String
     low = LCase$(s)
@@ -128,6 +136,10 @@ Private Function ClassifySeqLine(ByVal s As String) As String
     End If
     If Left$(s, 2) = "%%" Then
         ClassifySeqLine = "skip"
+        Exit Function
+    End If
+    If low = "autonumber" Or Left$(low, 11) = "autonumber " Then
+        ClassifySeqLine = "autonumber"
         Exit Function
     End If
     If Left$(low, 11) = "participant" Or Left$(low, 5) = "actor" Then
@@ -157,6 +169,31 @@ Private Function ClassifySeqLine(ByVal s As String) As String
     ClassifySeqLine = "skip"
 End Function
 
+' autonumber / autonumber off / autonumber 10
+' nextNo は次のメッセージに付ける番号（on のときだけ進む）
+Private Function ApplyAutonumber(ByVal s As String, ByRef useAuto As Boolean, ByRef nextNo As Long) As Boolean
+    Dim re As Object, m As Object, rest As String
+    Set re = CreateObject("VBScript.RegExp")
+    re.IgnoreCase = True
+    re.Pattern = "^autonumber(?:\s+(\S+))?\s*$"
+    Set m = re.Execute(s)
+    If m.Count = 0 Then Exit Function
+    rest = LCase$(Trim$(m(0).SubMatches(0) & ""))
+    If rest = "" Then
+        useAuto = True
+        If nextNo < 1 Then nextNo = 1
+    ElseIf rest = "off" Then
+        useAuto = False
+    ElseIf IsNumeric(rest) Then
+        useAuto = True
+        nextNo = CLng(rest)
+        If nextNo < 1 Then nextNo = 1
+    Else
+        Exit Function
+    End If
+    ApplyAutonumber = True
+End Function
+
 Private Function AddParticipant(ByVal s As String, actors As Object, actorOrder As Collection) As Boolean
     Dim re As Object, m As Object, id As String, label As String
     Set re = CreateObject("VBScript.RegExp")
@@ -171,9 +208,11 @@ Private Function AddParticipant(ByVal s As String, actors As Object, actorOrder 
     AddParticipant = True
 End Function
 
-Private Function AddMessage(ByVal s As String, actors As Object, actorOrder As Collection, events As Collection) As Boolean
+Private Function AddMessage(ByVal s As String, actors As Object, actorOrder As Collection, events As Collection, _
+    ByVal useAuto As Boolean, ByRef nextNo As Long) As Boolean
     Dim re As Object, m As Object
     Dim src As String, dst As String, op As String, label As String, tpl As String
+    Dim num As Long
     Set re = CreateObject("VBScript.RegExp")
     re.IgnoreCase = True
     re.Pattern = "^([A-Za-z_][A-Za-z0-9_.]*)\s*(-->>|->>)\s*([A-Za-z_][A-Za-z0-9_.]*)(?:\s*:\s*(.*))?$"
@@ -187,7 +226,11 @@ Private Function AddMessage(ByVal s As String, actors As Object, actorOrder As C
     EnsureActor actors, actorOrder, src, src
     EnsureActor actors, actorOrder, dst, dst
     If op = "-->>" Then tpl = TPL_MSG_DOT Else tpl = TPL_MSG
-    events.Add "msg" & vbLf & src & vbLf & dst & vbLf & tpl & vbLf & label
+    If useAuto Then
+        num = nextNo
+        nextNo = nextNo + 1
+    End If
+    events.Add "msg" & vbLf & src & vbLf & dst & vbLf & tpl & vbLf & label & vbLf & CStr(num)
     AddMessage = True
 End Function
 
@@ -231,7 +274,8 @@ Private Sub DrawSequence(ws As Worksheet, cfg As Worksheet, actors As Object, ac
     Dim id, i As Long, sh As Shape, c As Shape
     Dim leftAt As Single, y As Single, lifeBottom As Single
     Dim e As Variant, kind As String, src As String, dst As String, tplName As String, label As String
-    Dim srcX As Single, dstX As Single, side As String
+    Dim srcX As Single, dstX As Single, lineX As Single, side As String
+    Dim msgNo As Long, dir As Single
     Dim failNo As Long, failSrc As String, failDesc As String
 
     On Error GoTo Fail
@@ -259,9 +303,16 @@ Private Sub DrawSequence(ws As Worksheet, cfg As Worksheet, actors As Object, ac
             dst = MsgPart(CStr(e), 2)
             tplName = MsgPart(CStr(e), 3)
             label = MsgPart(CStr(e), 4)
+            msgNo = CLng(Val(MsgPart(CStr(e), 5)))
             srcX = CSng(centers(src))
             dstX = CSng(centers(dst))
-            Set c = AddLineFromTemplate(FindTemplate(cfg, tplName), ws, srcX, y, dstX, y)
+            lineX = srcX
+            If msgNo > 0 Then
+                Set sh = PlaceAutonumber(ws, cfg, srcX, y, msgNo)
+                If dstX >= srcX Then dir = 1 Else dir = -1
+                lineX = srcX + dir * (sh.Width / 2)
+            End If
+            Set c = AddLineFromTemplate(FindTemplate(cfg, tplName), ws, lineX, y, dstX, y)
             c.Name = "seq_msg_" & src & "_" & dst
             AddMsgLabel ws, srcX, dstX, y, label
             y = y + PlaceMsgRowGap
@@ -284,8 +335,9 @@ Private Sub DrawSequence(ws As Worksheet, cfg As Worksheet, actors As Object, ac
         c.Name = "seq_life_" & id
     Next
 
-    ' ライフラインを後から引くので、ノートを最前面に戻す
-    BringNotesToFront ws
+    ' ライフラインを後から引くので、番号丸→ノートの順で前面に戻す
+    BringNamedToFront ws, "seq_num_"
+    BringNamedToFront ws, "seq_note_"
 
     Application.ScreenUpdating = True
     Exit Sub
@@ -295,10 +347,44 @@ Fail:
     Err.Raise failNo, failSrc, failDesc
 End Sub
 
-Private Sub BringNotesToFront(ws As Worksheet)
+' 矢印の起点（ライフライン上）に通し番号の丸を置く
+Private Function PlaceAutonumber(ws As Worksheet, cfg As Worksheet, _
+    ByVal cx As Single, ByVal cy As Single, ByVal num As Long) As Shape
+    Dim tpl As Shape, sh As Shape
+    Set tpl = FindTemplate(cfg, TPL_AUTONUM)
+    If Not tpl Is Nothing Then
+        Set sh = CopyShape(tpl, ws)
+    Else
+        Set sh = ws.Shapes.AddShape(msoShapeOval, 0, 0, AUTONUM_SIZE, AUTONUM_SIZE)
+        sh.Fill.Visible = msoTrue
+        sh.Fill.ForeColor.RGB = RGB(80, 80, 80)
+        sh.Line.Visible = msoFalse
+        With sh.TextFrame2
+            .WordWrap = msoFalse
+            .AutoSize = msoAutoSizeNone
+            .MarginLeft = 0
+            .MarginRight = 0
+            .MarginTop = 0
+            .MarginBottom = 0
+            .VerticalAnchor = msoAnchorMiddle
+            .TextRange.Font.Size = 9
+            .TextRange.Font.Bold = msoTrue
+            .TextRange.Font.Fill.ForeColor.RGB = RGB(255, 255, 255)
+            .TextRange.ParagraphFormat.Alignment = msoAlignCenter
+        End With
+    End If
+    sh.Name = "seq_num_" & CStr(num)
+    sh.TextFrame2.TextRange.Text = CStr(num)
+    sh.Left = cx - sh.Width / 2
+    sh.Top = cy - sh.Height / 2
+    sh.ZOrder msoBringToFront
+    Set PlaceAutonumber = sh
+End Function
+
+Private Sub BringNamedToFront(ws As Worksheet, ByVal prefix As String)
     Dim sh As Shape
     For Each sh In ws.Shapes
-        If Left$(sh.Name, 9) = "seq_note_" Then sh.ZOrder msoBringToFront
+        If Left$(sh.Name, Len(prefix)) = prefix Then sh.ZOrder msoBringToFront
     Next
 End Sub
 
