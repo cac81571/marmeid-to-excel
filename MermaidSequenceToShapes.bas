@@ -3,7 +3,7 @@ Option Explicit
 
 ' Mermaid シーケンス図（最小） -> Excel オートシェイプ変換
 ' アクティブシートの A 列に sequenceDiagram を書いて MermaidSequenceToShapes を実行する。
-' 対応: participant / actor、->> と -->>、未宣言 ID の自動追加。
+' 対応: participant / actor、->> と -->>、Note left/right/over、未宣言 ID の自動追加。
 ' お手本図形のシート名は、記法シートの「設定シート」の右のセル。空なら「設定」。
 
 Private Const SETTING_SHEET As String = "設定"
@@ -13,24 +13,32 @@ Private Const TPL_ACTOR As String = "tpl_seq_actor"
 Private Const TPL_LIFELINE As String = "tpl_seq_lifeline"
 Private Const TPL_MSG As String = "tpl_seq_msg"
 Private Const TPL_MSG_DOT As String = "tpl_seq_msg_dot"
+Private Const TPL_NOTE As String = "tpl_seq_note"
 
 ' 配置の初期値（ポイント）。記法シートの sequenceDiagram 行が空のときに使う
 Private Const ORIGIN_LEFT As Single = 80
 Private Const ORIGIN_TOP As Single = 40
 Private Const ACTOR_GAP As Single = 160
-Private Const MSG_START_GAP As Single = 40
+Private Const MSG_START_GAP As Single = 16   ' 参加者下端?最初の段
 Private Const MSG_ROW_GAP As Single = 50
-Private Const LIFELINE_EXTRA As Single = 40
+Private Const LIFELINE_EXTRA As Single = 12  ' 最後の段?ライフライン下端
+Private Const NOTE_WIDTH_ADD As Single = 0   ' ノート横幅追加（お手本幅に足す）
+Private Const NOTE_BOTTOM_GAP As Single = 28 ' ノート下マージン（次の段まで）
+Private Const NOTE_HEIGHT As Single = 0      ' 0 はお手本／文字に合わせる
+Private Const NOTE_LIFELINE_GAP As Single = 8 ' left/right のときライフラインとのすき間
 
 Private PlaceOriginLeft As Single
 Private PlaceOriginTop As Single
 Private PlaceActorGap As Single
 Private PlaceMsgRowGap As Single
+Private PlaceNoteHeight As Single
+Private PlaceNoteWidthAdd As Single
+Private PlaceNoteBottomGap As Single
 
 Sub MermaidSequenceToShapes()
     Dim ws As Worksheet: Set ws = ActiveSheet
     Dim cfgName As String, layoutErr As String
-    Dim actors As Object, actorOrder As Collection, msgs As Collection
+    Dim actors As Object, actorOrder As Collection, events As Collection
     Dim r As Long, s As String, seenHeader As Boolean, lineKind As String
     Dim miss As String
 
@@ -49,7 +57,7 @@ Sub MermaidSequenceToShapes()
 
     Set actors = CreateObject("Scripting.Dictionary")
     Set actorOrder = New Collection
-    Set msgs = New Collection
+    Set events = New Collection
 
     For r = 1 To ws.Cells(ws.Rows.Count, 1).End(xlUp).Row
         s = Trim(CStr(ws.Cells(r, 1).Value & ""))
@@ -70,7 +78,11 @@ Sub MermaidSequenceToShapes()
                     ws.Cells(r, 1).Interior.Color = RGB(255, 192, 203)
                 End If
             Case "message"
-                If Not AddMessage(s, actors, actorOrder, msgs) Then
+                If Not AddMessage(s, actors, actorOrder, events) Then
+                    ws.Cells(r, 1).Interior.Color = RGB(255, 192, 203)
+                End If
+            Case "note"
+                If Not AddNote(s, actors, actorOrder, events) Then
                     ws.Cells(r, 1).Interior.Color = RGB(255, 192, 203)
                 End If
         End Select
@@ -91,15 +103,18 @@ NextRow:
     If FindTemplate(cfg, TPL_LIFELINE) Is Nothing Then miss = miss & TPL_LIFELINE & vbCrLf
     If FindTemplate(cfg, TPL_MSG) Is Nothing Then miss = miss & TPL_MSG & vbCrLf
     If FindTemplate(cfg, TPL_MSG_DOT) Is Nothing Then miss = miss & TPL_MSG_DOT & vbCrLf
+    If HasNoteEvent(events) Then
+        If FindTemplate(cfg, TPL_NOTE) Is Nothing Then miss = miss & TPL_NOTE & vbCrLf
+    End If
     If miss <> "" Then
         MsgBox "シート「" & cfg.Name & "」に、次の名前のお手本図形がありません。" & vbCrLf & vbCrLf & miss, vbExclamation
         Exit Sub
     End If
 
-    DrawSequence ws, cfg, actors, actorOrder, msgs
+    DrawSequence ws, cfg, actors, actorOrder, events
 End Sub
 
-' header / participant / message / skip / bad
+' header / participant / message / note / skip / bad
 Private Function ClassifySeqLine(ByVal s As String) As String
     Dim re As Object, low As String
     low = LCase$(s)
@@ -117,6 +132,13 @@ Private Function ClassifySeqLine(ByVal s As String) As String
     End If
     If Left$(low, 11) = "participant" Or Left$(low, 5) = "actor" Then
         ClassifySeqLine = "participant"
+        Exit Function
+    End If
+    If Left$(low, 4) = "note" Then
+        Set re = CreateObject("VBScript.RegExp")
+        re.IgnoreCase = True
+        re.Pattern = "^Note\s+(right of|left of|over)\s+[A-Za-z_][A-Za-z0-9_.]*(?:\s*,\s*[A-Za-z_][A-Za-z0-9_.]*)?\s*:.*"
+        If re.Test(s) Then ClassifySeqLine = "note" Else ClassifySeqLine = "bad"
         Exit Function
     End If
     Set re = CreateObject("VBScript.RegExp")
@@ -149,7 +171,7 @@ Private Function AddParticipant(ByVal s As String, actors As Object, actorOrder 
     AddParticipant = True
 End Function
 
-Private Function AddMessage(ByVal s As String, actors As Object, actorOrder As Collection, msgs As Collection) As Boolean
+Private Function AddMessage(ByVal s As String, actors As Object, actorOrder As Collection, events As Collection) As Boolean
     Dim re As Object, m As Object
     Dim src As String, dst As String, op As String, label As String, tpl As String
     Set re = CreateObject("VBScript.RegExp")
@@ -165,8 +187,36 @@ Private Function AddMessage(ByVal s As String, actors As Object, actorOrder As C
     EnsureActor actors, actorOrder, src, src
     EnsureActor actors, actorOrder, dst, dst
     If op = "-->>" Then tpl = TPL_MSG_DOT Else tpl = TPL_MSG
-    msgs.Add src & vbLf & dst & vbLf & tpl & vbLf & label
+    events.Add "msg" & vbLf & src & vbLf & dst & vbLf & tpl & vbLf & label
     AddMessage = True
+End Function
+
+' Note right of A: 文 / Note left of A: 文 / Note over A: 文 / Note over A,B: 文
+Private Function AddNote(ByVal s As String, actors As Object, actorOrder As Collection, events As Collection) As Boolean
+    Dim re As Object, m As Object
+    Dim side As String, id1 As String, id2 As String, body As String
+    Set re = CreateObject("VBScript.RegExp")
+    re.IgnoreCase = True
+    re.Pattern = "^Note\s+(right of|left of|over)\s+([A-Za-z_][A-Za-z0-9_.]*)(?:\s*,\s*([A-Za-z_][A-Za-z0-9_.]*))?\s*:\s*(.*)$"
+    Set m = re.Execute(s)
+    If m.Count = 0 Then Exit Function
+    side = LCase$(Trim$(m(0).SubMatches(0) & ""))
+    id1 = m(0).SubMatches(1)
+    id2 = Trim$(m(0).SubMatches(2) & "")
+    body = Trim$(m(0).SubMatches(3) & "")
+    If body = "" Then Exit Function
+    If side <> "over" And id2 <> "" Then Exit Function
+    EnsureActor actors, actorOrder, id1, id1
+    If id2 <> "" Then EnsureActor actors, actorOrder, id2, id2
+    events.Add "note" & vbLf & side & vbLf & id1 & vbLf & id2 & vbLf & body
+    AddNote = True
+End Function
+
+Private Function HasNoteEvent(events As Collection) As Boolean
+    Dim e As Variant
+    For Each e In events
+        If MsgPart(CStr(e), 0) = "note" Then HasNoteEvent = True: Exit Function
+    Next
 End Function
 
 Private Sub EnsureActor(actors As Object, actorOrder As Collection, ByVal id As String, ByVal label As String)
@@ -175,13 +225,13 @@ Private Sub EnsureActor(actors As Object, actorOrder As Collection, ByVal id As 
     actorOrder.Add id
 End Sub
 
-Private Sub DrawSequence(ws As Worksheet, cfg As Worksheet, actors As Object, actorOrder As Collection, msgs As Collection)
+Private Sub DrawSequence(ws As Worksheet, cfg As Worksheet, actors As Object, actorOrder As Collection, events As Collection)
     Dim centers As Object: Set centers = CreateObject("Scripting.Dictionary")
     Dim actorSh As Object: Set actorSh = CreateObject("Scripting.Dictionary")
     Dim id, i As Long, sh As Shape, c As Shape
     Dim leftAt As Single, y As Single, lifeBottom As Single
-    Dim e As Variant, src As String, dst As String, tplName As String, label As String
-    Dim srcX As Single, dstX As Single
+    Dim e As Variant, kind As String, src As String, dst As String, tplName As String, label As String
+    Dim srcX As Single, dstX As Single, side As String
     Dim failNo As Long, failSrc As String, failDesc As String
 
     On Error GoTo Fail
@@ -201,8 +251,31 @@ Private Sub DrawSequence(ws As Worksheet, cfg As Worksheet, actors As Object, ac
     Next
 
     Set sh = actorSh(CStr(actorOrder(1)))
-    lifeBottom = sh.Top + sh.Height + MSG_START_GAP + msgs.Count * PlaceMsgRowGap + LIFELINE_EXTRA
+    y = sh.Top + sh.Height + MSG_START_GAP
+    For Each e In events
+        kind = MsgPart(CStr(e), 0)
+        If kind = "msg" Then
+            src = MsgPart(CStr(e), 1)
+            dst = MsgPart(CStr(e), 2)
+            tplName = MsgPart(CStr(e), 3)
+            label = MsgPart(CStr(e), 4)
+            srcX = CSng(centers(src))
+            dstX = CSng(centers(dst))
+            Set c = AddLineFromTemplate(FindTemplate(cfg, tplName), ws, srcX, y, dstX, y)
+            c.Name = "seq_msg_" & src & "_" & dst
+            AddMsgLabel ws, srcX, dstX, y, label
+            y = y + PlaceMsgRowGap
+        ElseIf kind = "note" Then
+            side = MsgPart(CStr(e), 1)
+            src = MsgPart(CStr(e), 2)
+            dst = MsgPart(CStr(e), 3)
+            label = MsgPart(CStr(e), 4)
+            ' ノートの高さ＋下マージンだけ段を進める
+            y = y + PlaceNote(ws, cfg, centers, side, src, dst, y, label) + PlaceNoteBottomGap
+        End If
+    Next
 
+    lifeBottom = y + LIFELINE_EXTRA
     For i = 1 To actorOrder.Count
         id = CStr(actorOrder(i))
         Set sh = actorSh(id)
@@ -211,19 +284,8 @@ Private Sub DrawSequence(ws As Worksheet, cfg As Worksheet, actors As Object, ac
         c.Name = "seq_life_" & id
     Next
 
-    y = sh.Top + sh.Height + MSG_START_GAP
-    For Each e In msgs
-        src = MsgPart(CStr(e), 0)
-        dst = MsgPart(CStr(e), 1)
-        tplName = MsgPart(CStr(e), 2)
-        label = MsgPart(CStr(e), 3)
-        srcX = CSng(centers(src))
-        dstX = CSng(centers(dst))
-        Set c = AddLineFromTemplate(FindTemplate(cfg, tplName), ws, srcX, y, dstX, y)
-        c.Name = "seq_msg_" & src & "_" & dst
-        AddMsgLabel ws, srcX, dstX, y, label
-        y = y + PlaceMsgRowGap
-    Next
+    ' ライフラインを後から引くので、ノートを最前面に戻す
+    BringNotesToFront ws
 
     Application.ScreenUpdating = True
     Exit Sub
@@ -232,6 +294,58 @@ Fail:
     failNo = Err.Number: failSrc = Err.Source: failDesc = Err.Description
     Err.Raise failNo, failSrc, failDesc
 End Sub
+
+Private Sub BringNotesToFront(ws As Worksheet)
+    Dim sh As Shape
+    For Each sh In ws.Shapes
+        If Left$(sh.Name, 9) = "seq_note_" Then sh.ZOrder msoBringToFront
+    Next
+End Sub
+
+' ノートを y を上端にして置き、使った高さを返す
+Private Function PlaceNote(ws As Worksheet, cfg As Worksheet, centers As Object, _
+    ByVal side As String, ByVal id1 As String, ByVal id2 As String, ByVal y As Single, ByVal body As String) As Single
+    Dim sh As Shape
+    Dim x1 As Single, x2 As Single, leftAt As Single, w As Single, lo As Single, hi As Single
+    ' 文字オプション（余白・折り返し・配置など）はお手本のまま。本文だけ差し替える
+    Set sh = CopyShape(FindTemplate(cfg, TPL_NOTE), ws)
+    sh.Name = "seq_note_" & id1
+    body = NoteText(body)
+    sh.TextFrame2.TextRange.Text = body
+    x1 = CSng(centers(id1))
+    If id2 <> "" Then x2 = CSng(centers(id2)) Else x2 = x1
+    If x2 < x1 Then lo = x2: hi = x1 Else lo = x1: hi = x2
+
+    ' ノート横幅追加は幅を広げる（狭くはしない）
+    If side = "over" And id2 <> "" Then
+        w = hi - lo + PlaceNoteWidthAdd
+        If w < 80 Then w = 80
+        sh.Width = w
+        leftAt = (lo + hi) / 2 - sh.Width / 2
+    Else
+        sh.Width = sh.Width + PlaceNoteWidthAdd
+        Select Case side
+            Case "left": leftAt = x1 - sh.Width - NOTE_LIFELINE_GAP
+            Case "right": leftAt = x1 + NOTE_LIFELINE_GAP
+            Case Else: leftAt = x1 - sh.Width / 2
+        End Select
+    End If
+    sh.Left = leftAt
+    sh.Top = y
+    If PlaceNoteHeight > 0 Then sh.Height = PlaceNoteHeight
+    sh.ZOrder msoBringToFront
+    If sh.Height < PlaceMsgRowGap Then PlaceNote = PlaceMsgRowGap Else PlaceNote = sh.Height
+End Function
+
+Private Function NoteText(ByVal body As String) As String
+    body = Replace(body, "<br/>", vbLf)
+    body = Replace(body, "<br />", vbLf)
+    body = Replace(body, "<br>", vbLf)
+    body = Replace(body, "<BR/>", vbLf)
+    body = Replace(body, "<BR />", vbLf)
+    body = Replace(body, "<BR>", vbLf)
+    NoteText = body
+End Function
 
 ' 始点・終点つきで線を作り、お手本の線の見た目を写す
 Private Function AddLineFromTemplate(tpl As Shape, dest As Worksheet, _
@@ -298,13 +412,23 @@ Private Function CopyShape(tpl As Shape, dest As Worksheet) As Shape
     Set sh = dest.Shapes.AddShape(tpl.AutoShapeType, 0, 0, tpl.Width, tpl.Height)
     tpl.PickUp
     sh.Apply
+    ' 文字オプションは設定シートのお手本から写す（呼び出し側で上書きしない）
+    On Error Resume Next
     With sh.TextFrame2
+        .WordWrap = tpl.TextFrame2.WordWrap
+        .AutoSize = tpl.TextFrame2.AutoSize
+        .MarginLeft = tpl.TextFrame2.MarginLeft
+        .MarginRight = tpl.TextFrame2.MarginRight
+        .MarginTop = tpl.TextFrame2.MarginTop
+        .MarginBottom = tpl.TextFrame2.MarginBottom
         .HorizontalAnchor = tpl.TextFrame2.HorizontalAnchor
         .VerticalAnchor = tpl.TextFrame2.VerticalAnchor
         .TextRange.Font.Size = tpl.TextFrame2.TextRange.Font.Size
         .TextRange.Font.Fill.ForeColor.RGB = tpl.TextFrame2.TextRange.Font.Fill.ForeColor.RGB
         .TextRange.Font.NameFarEast = tpl.TextFrame2.TextRange.Font.NameFarEast
+        .TextRange.ParagraphFormat.Alignment = tpl.TextFrame2.TextRange.ParagraphFormat.Alignment
     End With
+    On Error GoTo 0
     Set CopyShape = sh
 End Function
 
@@ -313,11 +437,15 @@ Private Function LoadSeqLayout(ByRef errMsg As String) As Boolean
     Dim ws As Worksheet
     Dim headerRow As Long, dataRow As Long, c As Long, r As Long
     Dim noteCol As Long, leftCol As Long, topCol As Long, gapCol As Long, msgCol As Long
+    Dim noteHCol As Long, noteWidthCol As Long, noteBottomCol As Long
 
     PlaceOriginLeft = ORIGIN_LEFT
     PlaceOriginTop = ORIGIN_TOP
     PlaceActorGap = ACTOR_GAP
     PlaceMsgRowGap = MSG_ROW_GAP
+    PlaceNoteHeight = NOTE_HEIGHT
+    PlaceNoteWidthAdd = NOTE_WIDTH_ADD
+    PlaceNoteBottomGap = NOTE_BOTTOM_GAP
     LoadSeqLayout = True
 
     If Not SheetExists(NOTATION_SHEET) Then Exit Function
@@ -343,6 +471,11 @@ Private Function LoadSeqLayout(ByRef errMsg As String) As Boolean
     topCol = HeaderCol(ws, headerRow, "開始 Top")
     gapCol = HeaderCol(ws, headerRow, "参加者間隔")
     msgCol = HeaderCol(ws, headerRow, "メッセージ行の間隔")
+    noteHCol = HeaderCol(ws, headerRow, "ノートの高さ")
+    noteWidthCol = HeaderCol(ws, headerRow, "ノート横幅追加")
+    If noteWidthCol = 0 Then noteWidthCol = HeaderCol(ws, headerRow, "ノート左右余白")
+    noteBottomCol = HeaderCol(ws, headerRow, "ノート下マージン")
+    If noteBottomCol = 0 Then noteBottomCol = HeaderCol(ws, headerRow, "ノート下余白")
 
     dataRow = 0
     For r = headerRow + 1 To headerRow + 50
@@ -357,6 +490,9 @@ Private Function LoadSeqLayout(ByRef errMsg As String) As Boolean
     If Not ApplyPlaceNum(ws, dataRow, topCol, PlaceOriginTop, errMsg) Then LoadSeqLayout = False: Exit Function
     If Not ApplyPlaceNum(ws, dataRow, gapCol, PlaceActorGap, errMsg) Then LoadSeqLayout = False: Exit Function
     If Not ApplyPlaceNum(ws, dataRow, msgCol, PlaceMsgRowGap, errMsg) Then LoadSeqLayout = False: Exit Function
+    If Not ApplyPlaceNum(ws, dataRow, noteHCol, PlaceNoteHeight, errMsg) Then LoadSeqLayout = False: Exit Function
+    If Not ApplyPlaceNum(ws, dataRow, noteWidthCol, PlaceNoteWidthAdd, errMsg) Then LoadSeqLayout = False: Exit Function
+    If Not ApplyPlaceNum(ws, dataRow, noteBottomCol, PlaceNoteBottomGap, errMsg) Then LoadSeqLayout = False: Exit Function
 End Function
 
 Private Function HeaderCol(ws As Worksheet, ByVal row As Long, ByVal title As String) As Long
