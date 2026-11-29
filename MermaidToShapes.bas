@@ -169,15 +169,23 @@ Sub ClearAllObjects()
 End Sub
 
 ' アクティブシートの図形・コネクタなどをすべて選択する（フォームボタンは除く）
+' Range 一括指定は環境によって 1004 になるので、選べるものだけ順に追加する
 Sub SelectAllObjects()
-    Dim sh As Shape, first As Boolean
+    Dim sh As Shape
+    Dim first As Boolean
     first = True
+    On Error Resume Next
     For Each sh In ActiveSheet.Shapes
         If Not IsFormButton(sh) Then
             sh.Select Replace:=first
-            first = False
+            If Err.Number = 0 Then
+                first = False
+            Else
+                Err.Clear
+            End If
         End If
     Next
+    On Error GoTo 0
 End Sub
 
 ' 段の位置を決める。横並びの基準は、その段で一番大きい図形
